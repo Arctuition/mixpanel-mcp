@@ -31,10 +31,10 @@ server.tool(
       // Create authorization header using base64 encoding of credentials
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       // Construct URL with query parameters
       const url = `https://mixpanel.com/api/query/events/top?project_id=${project_id}&type=${type}${limit ? `&limit=${limit}` : ''}`;
-      
+
       // Set up request options
       const options = {
         method: 'GET',
@@ -43,17 +43,17 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       // Make the API request
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`HTTP error! status: ${response.status} - ${errorText}`);
       }
-      
+
       const data = await response.json();
-      
+
       return {
         content: [
           {
@@ -80,28 +80,58 @@ server.tool(
 
 server.tool(
   "profile_event_activity",
-  "Get data for a profile's event activity. Useful for understanding individual user journeys, troubleshooting user-specific issues, and analyzing behavior patterns of specific users.",
+  "Get data for a profile's event activity. Useful for understanding individual user journeys, troubleshooting user-specific issues, and analyzing behavior patterns of specific users. Supports both date-only (yyyy-mm-dd) and datetime (yyyy-mm-dd HH:MM:SS) formats for precise time filtering. Optionally limit the number of events returned.",
   {
     project_id: z.string().describe("The Mixpanel project ID. Optional since it has a default.").optional(),
     workspace_id: z.string().describe("The ID of the workspace if applicable").optional(),
     distinct_ids: z.string().describe("A JSON array as a string representing the `distinct_ids` to return activity feeds for. Example: `[\"12a34aa567eb8d-9ab1c26f345b67-89123c45-6aeaa7-89f12af345f678\"]`"),
-    from_date: z.string().describe("The date in yyyy-mm-dd format to begin querying from (inclusive)"),
-    to_date: z.string().describe("The date in yyyy-mm-dd format to query to (inclusive)"),
+    from_date: z.string().describe("The date or datetime in yyyy-mm-dd or yyyy-mm-dd HH:MM:SS format to begin querying from (inclusive). If time is provided, events will be filtered to only include those at or after the specified time."),
+    to_date: z.string().describe("The date or datetime in yyyy-mm-dd or yyyy-mm-dd HH:MM:SS format to query to (inclusive). If time is provided, events will be filtered to only include those at or before the specified time."),
+    limit: z.number().optional().describe("Maximum number of events to return. If specified, only the first N events (after time filtering) will be returned."),
   },
-  async ({ project_id = DEFAULT_PROJECT_ID, workspace_id, distinct_ids, from_date, to_date }) => {
+  async ({ project_id = DEFAULT_PROJECT_ID, workspace_id, distinct_ids, from_date, to_date, limit }) => {
     try {
+      // Parse datetime strings to extract date and optional time
+      const parseDateTime = (datetimeStr: string): { date: string, timestamp?: number } => {
+        const trimmed = datetimeStr.trim();
+        // Try to parse as datetime (yyyy-mm-dd HH:MM:SS)
+        const datetimeMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}):(\d{2}):(\d{2}))?$/);
+        if (!datetimeMatch) {
+          throw new Error(`Invalid date/datetime format: ${trimmed}. Expected yyyy-mm-dd or yyyy-mm-dd HH:MM:SS`);
+        }
+
+        const date = datetimeMatch[1];
+        let timestamp: number | undefined;
+
+        // If time is provided, calculate timestamp (UTC)
+        if (datetimeMatch[2] && datetimeMatch[3] && datetimeMatch[4]) {
+          const hour = parseInt(datetimeMatch[2], 10);
+          const minute = parseInt(datetimeMatch[3], 10);
+          const second = parseInt(datetimeMatch[4], 10);
+
+          // Create date string in ISO format and parse as UTC
+          const isoString = `${date}T${datetimeMatch[2]}:${datetimeMatch[3]}:${datetimeMatch[4]}Z`;
+          timestamp = Math.floor(new Date(isoString).getTime() / 1000);
+        }
+
+        return { date, timestamp };
+      };
+
+      const fromParsed = parseDateTime(from_date);
+      const toParsed = parseDateTime(to_date);
+
       // Create authorization header using base64 encoding of credentials
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
-      // Construct URL with query parameters
-      let url = `https://mixpanel.com/api/query/stream/query?project_id=${project_id}&distinct_ids=${encodeURIComponent(distinct_ids)}&from_date=${from_date}&to_date=${to_date}`;
-      
+
+      // Construct URL with query parameters (use date part for API call)
+      let url = `https://mixpanel.com/api/query/stream/query?project_id=${project_id}&distinct_ids=${encodeURIComponent(distinct_ids)}&from_date=${fromParsed.date}&to_date=${toParsed.date}`;
+
       // Add optional workspace_id if provided
       if (workspace_id) {
         url += `&workspace_id=${workspace_id}`;
       }
-      
+
       // Set up request options
       const options = {
         method: 'GET',
@@ -110,21 +140,86 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       // Make the API request
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`API request failed with status ${response.status}: ${errorText}`);
       }
-      
+
       const data = await response.json();
+
+      // Helper function to extract all events from the response structure
+      const extractEvents = (data: any): any[] => {
+        if (Array.isArray(data)) {
+          return data.flatMap(extractEvents);
+        }
+        if (data && typeof data === 'object') {
+          if (data.events && Array.isArray(data.events)) {
+            return data.events;
+          }
+          if (data.results) {
+            return extractEvents(data.results);
+          }
+          // Check if this object itself is an event
+          if (data.event && data.properties && typeof data.properties.time === 'number') {
+            return [data];
+          }
+        }
+        return [];
+      };
+
+      // Helper function to find the first location where events are stored and replace them
+      const replaceEventsInStructure = (obj: any, newEvents: any[]): any => {
+        if (Array.isArray(obj)) {
+          return obj.map(item => replaceEventsInStructure(item, newEvents));
+        }
+        if (obj && typeof obj === 'object') {
+          if (obj.events && Array.isArray(obj.events)) {
+            // Replace events array with the filtered/limited events
+            return { ...obj, events: newEvents };
+          }
+          if (obj.results) {
+            return { ...obj, results: replaceEventsInStructure(obj.results, newEvents) };
+          }
+        }
+        return obj;
+      };
+
+      // Extract all events
+      let allEvents = extractEvents(data);
+
+      // Apply time filtering if needed
+      if (fromParsed.timestamp !== undefined || toParsed.timestamp !== undefined) {
+        allEvents = allEvents.filter((event: any) => {
+          const eventTime = event?.properties?.time;
+          if (typeof eventTime !== 'number') return true; // Keep events without time
+
+          if (fromParsed.timestamp !== undefined && eventTime < fromParsed.timestamp) {
+            return false;
+          }
+          if (toParsed.timestamp !== undefined && eventTime > toParsed.timestamp) {
+            return false;
+          }
+          return true;
+        });
+      }
+
+      // Apply limit if specified
+      if (limit !== undefined && limit > 0) {
+        allEvents = allEvents.slice(0, limit);
+      }
+
+      // Reconstruct the response structure with filtered/limited events
+      const processedData = replaceEventsInStructure(data, allEvents);
+
       return {
         content: [
           {
             type: "text",
-            text: JSON.stringify(data)
+            text: JSON.stringify(processedData)
           }
         ]
       };
@@ -157,10 +252,10 @@ server.tool(
       // Create authorization header using base64 encoding of credentials
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       // Construct URL with query parameters
       const url = `https://mixpanel.com/api/query/events/names?project_id=${project_id}&type=${type}${limit ? `&limit=${limit}` : ''}`;
-      
+
       // Set up request options
       const options = {
         method: 'GET',
@@ -169,17 +264,17 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       // Make the API request
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`HTTP error! status: ${response.status} - ${errorText}`);
       }
-      
+
       const data = await response.json();
-      
+
       return {
         content: [
           {
@@ -221,12 +316,12 @@ server.tool(
       // Create authorization header using base64 encoding of credentials
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       // Validate parameters
       if (!interval && (!from_date || !to_date)) {
         throw new Error("You must specify either interval or both from_date and to_date");
       }
-      
+
       // Parse events to ensure it's a valid JSON array
       let parsedEvents;
       try {
@@ -237,14 +332,14 @@ server.tool(
       } catch (e: any) {
         throw new Error(`Invalid events format: ${e.message}`);
       }
-      
+
       // Build query parameters
       const queryParams = new URLSearchParams({
         project_id: project_id || '',
         type: type,
         unit: unit
       });
-      
+
       // Add either interval or date range
       if (interval) {
         queryParams.append('interval', interval.toString());
@@ -252,13 +347,13 @@ server.tool(
         queryParams.append('from_date', from_date || '');
         queryParams.append('to_date', to_date || '');
       }
-      
+
       // Add events parameter
       queryParams.append('event', event);
-      
+
       // Construct URL with query parameters
       const url = `https://mixpanel.com/api/query/events?${queryParams.toString()}`;
-      
+
       // Set up request options
       const options = {
         method: 'GET',
@@ -267,17 +362,17 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       // Make the API request
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`HTTP error! status: ${response.status} - ${errorText}`);
       }
-      
+
       const data = await response.json();
-      
+
       return {
         content: [
           {
@@ -322,12 +417,12 @@ server.tool(
       // Create authorization header using base64 encoding of credentials
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       // Validate parameters
       if (!interval && (!from_date || !to_date)) {
         throw new Error("You must specify either interval or both from_date and to_date");
       }
-      
+
       // Parse values if provided
       let parsedValues;
       if (values) {
@@ -340,7 +435,7 @@ server.tool(
           throw new Error(`Invalid values format: ${e instanceof Error ? e.message : String(e)}`);
         }
       }
-      
+
       // Build query parameters
       const queryParams = new URLSearchParams({
         project_id: project_id || '',
@@ -349,12 +444,12 @@ server.tool(
         type: type,
         unit: unit
       });
-      
+
       // Add values if provided
       if (values) {
         queryParams.append('values', values);
       }
-      
+
       // Add either interval or date range
       if (interval) {
         queryParams.append('interval', interval.toString());
@@ -362,15 +457,15 @@ server.tool(
         queryParams.append('from_date', from_date || '');
         queryParams.append('to_date', to_date || '');
       }
-      
+
       // Add limit if provided
       if (limit) {
         queryParams.append('limit', limit.toString());
       }
-      
+
       // Construct URL with query parameters
       const url = `https://mixpanel.com/api/query/events/properties?${queryParams.toString()}`;
-      
+
       // Set up request options
       const options = {
         method: 'GET',
@@ -379,17 +474,17 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       // Make the API request
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`HTTP error! status: ${response.status} - ${errorText}`);
       }
-      
+
       const data = await response.json();
-      
+
       return {
         content: [
           {
@@ -426,18 +521,18 @@ server.tool(
     try {
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       const queryParams = new URLSearchParams({
         project_id: project_id || '',
         bookmark_id: bookmark_id
       });
-      
+
       if (workspace_id) {
         queryParams.append('workspace_id', workspace_id);
       }
-      
+
       const url = `https://mixpanel.com/api/query/insights?${queryParams.toString()}`;
-      
+
       const options = {
         method: 'GET',
         headers: {
@@ -445,16 +540,16 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`HTTP error! status: ${response.status} - ${errorText}`);
       }
-      
+
       const data = await response.json();
-      
+
       return {
         content: [
           {
@@ -497,22 +592,22 @@ server.tool(
     try {
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       const queryParams = new URLSearchParams({
         project_id: project_id || '',
         funnel_id: funnel_id,
         from_date: from_date,
         to_date: to_date
       });
-      
+
       if (workspace_id) queryParams.append('workspace_id', workspace_id);
       if (length) queryParams.append('length', length.toString());
       if (length_unit) queryParams.append('length_unit', length_unit);
       if (interval) queryParams.append('interval', interval.toString());
       if (unit) queryParams.append('unit', unit);
-      
+
       const url = `https://mixpanel.com/api/query/funnels?${queryParams.toString()}`;
-      
+
       const options = {
         method: 'GET',
         headers: {
@@ -520,14 +615,14 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`HTTP error! status: ${response.status} - ${errorText}`);
       }
-      
+
       const data = await response.json();
 
       return {
@@ -565,17 +660,17 @@ server.tool(
     try {
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       const queryParams = new URLSearchParams({
         project_id: project_id || ''
       });
-      
+
       if (workspace_id) {
         queryParams.append('workspace_id', workspace_id);
       }
-      
+
       const url = `https://mixpanel.com/api/query/funnels/list?${queryParams.toString()}`;
-      
+
       const options = {
         method: 'GET',
         headers: {
@@ -583,16 +678,16 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`HTTP error! status: ${response.status} - ${errorText}`);
       }
-      
+
       const data = await response.json();
-      
+
       return {
         content: [
           {
@@ -628,17 +723,17 @@ server.tool(
     try {
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       const queryParams = new URLSearchParams({
         project_id: project_id || ''
       });
-      
+
       if (workspace_id) {
         queryParams.append('workspace_id', workspace_id);
       }
-      
+
       const url = `https://mixpanel.com/api/query/cohorts/list?${queryParams.toString()}`;
-      
+
       const options = {
         method: 'GET',
         headers: {
@@ -646,16 +741,16 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`HTTP error! status: ${response.status} - ${errorText}`);
       }
-      
+
       const data = await response.json();
-      
+
       return {
         content: [
           {
@@ -717,13 +812,13 @@ server.tool(
     try {
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       const queryParams = new URLSearchParams({
         project_id: project_id || '',
         from_date: from_date,
         to_date: to_date
       });
-      
+
       if (workspace_id) queryParams.append('workspace_id', workspace_id);
       if (retention_type) queryParams.append('retention_type', retention_type);
       if (born_event) queryParams.append('born_event', born_event);
@@ -735,9 +830,9 @@ server.tool(
       if (unit) queryParams.append('unit', unit);
       if (on) queryParams.append('on', on);
       if (limit) queryParams.append('limit', limit.toString());
-      
+
       const url = `https://mixpanel.com/api/query/retention?${queryParams.toString()}`;
-      
+
       const options = {
         method: 'GET',
         headers: {
@@ -745,16 +840,16 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`HTTP error! status: ${response.status} - ${errorText}`);
       }
-      
+
       const data = await response.json();
-      
+
       return {
         content: [
           {
@@ -793,19 +888,19 @@ server.tool(
       // Create authorization header using base64 encoding of credentials
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       // Construct URL with query parameters
       const queryParams = new URLSearchParams();
       queryParams.append('project_id', project_id);
       if (workspace_id) queryParams.append('workspace_id', workspace_id);
-      
+
       const url = `https://mixpanel.com/api/query/jql?${queryParams.toString()}`;
-      
+
       // Prepare form data for POST request
       const formData = new URLSearchParams();
       formData.append('script', script);
       if (params) formData.append('params', params);
-      
+
       // Set up request options
       const options = {
         method: 'POST',
@@ -816,17 +911,17 @@ server.tool(
         },
         body: formData
       };
-      
+
       // Make the API request
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`HTTP error! status: ${response.status} - ${errorText}`);
       }
-      
+
       const data = await response.json();
-      
+
       return {
         content: [
           {
@@ -875,7 +970,7 @@ server.tool(
     try {
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       const queryParams = new URLSearchParams({
         project_id: project_id || '',
         event: event,
@@ -883,13 +978,13 @@ server.tool(
         to_date: to_date,
         on: on
       });
-      
+
       if (workspace_id) queryParams.append('workspace_id', workspace_id);
       if (unit) queryParams.append('unit', unit);
       if (where) queryParams.append('where', where);
-      
+
       const url = `https://mixpanel.com/api/query/segmentation/sum?${queryParams.toString()}`;
-      
+
       const options = {
         method: 'GET',
         headers: {
@@ -897,14 +992,14 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`HTTP error! status: ${response.status} - ${errorText}`);
       }
-      
+
       const data = await response.json();
 
       return {
@@ -963,37 +1058,37 @@ server.tool(
     filter_by_cohort: z.string().describe("Takes a JSON object with a single key called 'id' whose value is the cohort ID. Example: '{\"id\":12345}'").optional(),
     include_all_users: z.boolean().describe("Only applicable with 'filter_by_cohort' parameter. Default is true").optional(),
   },
-  async ({ 
-    project_id = DEFAULT_PROJECT_ID, 
-    workspace_id, 
-    distinct_id, 
-    distinct_ids, 
-    data_group_id, 
-    where, 
-    output_properties, 
-    session_id, 
-    page, 
-    behaviors, 
-    as_of_timestamp, 
-    filter_by_cohort, 
-    include_all_users 
+  async ({
+    project_id = DEFAULT_PROJECT_ID,
+    workspace_id,
+    distinct_id,
+    distinct_ids,
+    data_group_id,
+    where,
+    output_properties,
+    session_id,
+    page,
+    behaviors,
+    as_of_timestamp,
+    filter_by_cohort,
+    include_all_users
   }) => {
     try {
       // Create authorization header using base64 encoding of credentials
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       // Construct base URL with project_id
       let url = `https://mixpanel.com/api/query/engage?project_id=${project_id}`;
-      
+
       // Add optional workspace_id if provided
       if (workspace_id) {
         url += `&workspace_id=${workspace_id}`;
       }
-      
+
       // Create form data for POST request
       const formData = new URLSearchParams();
-      
+
       // Add optional parameters to form data if they exist
       if (distinct_id) formData.append('distinct_id', distinct_id);
       if (distinct_ids) formData.append('distinct_ids', distinct_ids);
@@ -1006,7 +1101,7 @@ server.tool(
       if (as_of_timestamp !== undefined) formData.append('as_of_timestamp', as_of_timestamp.toString());
       if (filter_by_cohort) formData.append('filter_by_cohort', filter_by_cohort);
       if (include_all_users !== undefined) formData.append('include_all_users', include_all_users.toString());
-      
+
       // Set up request options
       const options = {
         method: 'POST',
@@ -1017,15 +1112,15 @@ server.tool(
         },
         body: formData
       };
-      
+
       // Make the API request
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`API request failed with status ${response.status}: ${errorText}`);
       }
-      
+
       const data = await response.json();
       return {
         content: [
@@ -1072,33 +1167,33 @@ server.tool(
     on: z.string().describe("The property expression to segment the second event on").optional(),
     limit: z.number().describe("Return the top limit segmentation values. This parameter does nothing if 'on' is not specified").optional(),
   },
-  async ({ 
-    project_id = DEFAULT_PROJECT_ID, 
-    workspace_id, 
-    from_date, 
-    to_date, 
-    unit, 
-    addiction_unit, 
-    event, 
-    where, 
-    on, 
-    limit 
+  async ({
+    project_id = DEFAULT_PROJECT_ID,
+    workspace_id,
+    from_date,
+    to_date,
+    unit,
+    addiction_unit,
+    event,
+    where,
+    on,
+    limit
   }) => {
     try {
       // Create authorization header using base64 encoding of credentials
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       // Construct base URL with required parameters
       let url = `https://mixpanel.com/api/query/retention/addiction?project_id=${project_id}&from_date=${from_date}&to_date=${to_date}&unit=${unit}&addiction_unit=${addiction_unit}`;
-      
+
       // Add optional parameters if they exist
       if (workspace_id) url += `&workspace_id=${workspace_id}`;
       if (event) url += `&event=${encodeURIComponent(event)}`;
       if (where) url += `&where=${encodeURIComponent(where)}`;
       if (on) url += `&on=${encodeURIComponent(on)}`;
       if (limit !== undefined) url += `&limit=${limit}`;
-      
+
       // Set up request options
       const options = {
         method: 'GET',
@@ -1107,15 +1202,15 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       // Make the API request
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`API request failed with status ${response.status}: ${errorText}`);
       }
-      
+
       const data = await response.json();
       return {
         content: [
@@ -1164,28 +1259,28 @@ server.tool(
     type: z.enum(["general", "unique", "average"]).describe("The type of analysis to perform, either general, unique, or average, defaults to general").optional(),
     format: z.enum(["csv"]).describe("Can be set to 'csv'").optional(),
   },
-  async ({ 
-    project_id = DEFAULT_PROJECT_ID, 
-    workspace_id, 
-    event, 
-    from_date, 
-    to_date, 
-    on, 
-    unit, 
-    interval, 
-    where, 
-    limit, 
-    type, 
-    format 
+  async ({
+    project_id = DEFAULT_PROJECT_ID,
+    workspace_id,
+    event,
+    from_date,
+    to_date,
+    on,
+    unit,
+    interval,
+    where,
+    limit,
+    type,
+    format
   }) => {
     try {
       // Create authorization header using base64 encoding of credentials
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       // Construct base URL with required parameters
       let url = `https://mixpanel.com/api/query/segmentation?project_id=${project_id}&event=${encodeURIComponent(event)}&from_date=${from_date}&to_date=${to_date}`;
-      
+
       // Add optional parameters if they exist
       if (workspace_id) url += `&workspace_id=${workspace_id}`;
       if (on) url += `&on=${encodeURIComponent(on)}`;
@@ -1195,7 +1290,7 @@ server.tool(
       if (limit !== undefined) url += `&limit=${limit}`;
       if (type) url += `&type=${type}`;
       if (format) url += `&format=${format}`;
-      
+
       // Set up request options
       const options = {
         method: 'GET',
@@ -1204,15 +1299,15 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       // Make the API request
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`API request failed with status ${response.status}: ${errorText}`);
       }
-      
+
       const data = await response.json();
       return {
         content: [
@@ -1250,31 +1345,31 @@ server.tool(
                 | <unary op> ::= '-' | 'not'`),
     type: z.enum(["general", "unique", "average"]).describe("The type of analysis to perform, either general, unique, or average, defaults to general").optional(),
   },
-  async ({ 
-    project_id = DEFAULT_PROJECT_ID, 
-    workspace_id, 
-    event, 
-    from_date, 
-    to_date, 
-    on, 
-    unit, 
-    where, 
-    type 
+  async ({
+    project_id = DEFAULT_PROJECT_ID,
+    workspace_id,
+    event,
+    from_date,
+    to_date,
+    on,
+    unit,
+    where,
+    type
   }) => {
     try {
       // Create authorization header using base64 encoding of credentials
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       // Construct base URL with required parameters
       let url = `https://mixpanel.com/api/query/segmentation/numeric?project_id=${project_id}&event=${encodeURIComponent(event)}&from_date=${from_date}&to_date=${to_date}&on=${encodeURIComponent(on)}`;
-      
+
       // Add optional parameters if they exist
       if (workspace_id) url += `&workspace_id=${workspace_id}`;
       if (unit) url += `&unit=${unit}`;
       if (where) url += `&where=${encodeURIComponent(where)}`;
       if (type) url += `&type=${type}`;
-      
+
       // Set up request options
       const options = {
         method: 'GET',
@@ -1283,15 +1378,15 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       // Make the API request
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`API request failed with status ${response.status}: ${errorText}`);
       }
-      
+
       const data = await response.json();
       return {
         content: [
@@ -1336,29 +1431,29 @@ server.tool(
                   '>' | '>=' | '<' | '<=' | 'in' | 'and' | 'or'
                 | <unary op> ::= '-' | 'not'`).optional(),
   },
-  async ({ 
-    project_id = DEFAULT_PROJECT_ID, 
-    workspace_id, 
-    event, 
-    from_date, 
-    to_date, 
-    on, 
-    unit, 
-    where 
+  async ({
+    project_id = DEFAULT_PROJECT_ID,
+    workspace_id,
+    event,
+    from_date,
+    to_date,
+    on,
+    unit,
+    where
   }) => {
     try {
       // Create authorization header using base64 encoding of credentials
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       // Construct base URL with required parameters
       let url = `https://mixpanel.com/api/query/segmentation/average?project_id=${project_id}&event=${encodeURIComponent(event)}&from_date=${from_date}&to_date=${to_date}&on=${encodeURIComponent(on)}`;
-      
+
       // Add optional parameters if they exist
       if (workspace_id) url += `&workspace_id=${workspace_id}`;
       if (unit) url += `&unit=${unit}`;
       if (where) url += `&where=${encodeURIComponent(where)}`;
-      
+
       // Set up request options
       const options = {
         method: 'GET',
@@ -1367,15 +1462,15 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       // Make the API request
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`API request failed with status ${response.status}: ${errorText}`);
       }
-      
+
       const data = await response.json();
       return {
         content: [
@@ -1410,24 +1505,24 @@ server.tool(
     event: z.string().describe("The event that you wish to get data for. Note: this is a single event name, not an array"),
     limit: z.number().describe("The maximum number of properties to return. Defaults to 10").optional(),
   },
-  async ({ 
-    project_id = DEFAULT_PROJECT_ID, 
-    workspace_id, 
-    event, 
-    limit 
+  async ({
+    project_id = DEFAULT_PROJECT_ID,
+    workspace_id,
+    event,
+    limit
   }) => {
     try {
       // Create authorization header using base64 encoding of credentials
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       // Construct base URL with required parameters
       let url = `https://mixpanel.com/api/query/events/properties/top?project_id=${project_id}&event=${encodeURIComponent(event)}`;
-      
+
       // Add optional parameters if they exist
       if (workspace_id) url += `&workspace_id=${workspace_id}`;
       if (limit !== undefined) url += `&limit=${limit}`;
-      
+
       // Set up request options
       const options = {
         method: 'GET',
@@ -1436,15 +1531,15 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       // Make the API request
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`API request failed with status ${response.status}: ${errorText}`);
       }
-      
+
       const data = await response.json();
       return {
         content: [
@@ -1479,25 +1574,25 @@ server.tool(
     name: z.string().describe("The name of the property you would like to get data for"),
     limit: z.number().describe("The maximum number of values to return. Defaults to 255").optional(),
   },
-  async ({ 
-    project_id = DEFAULT_PROJECT_ID, 
-    workspace_id, 
-    event, 
+  async ({
+    project_id = DEFAULT_PROJECT_ID,
+    workspace_id,
+    event,
     name,
-    limit 
+    limit
   }) => {
     try {
       // Create authorization header using base64 encoding of credentials
       const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
       const encodedCredentials = Buffer.from(credentials).toString('base64');
-      
+
       // Construct base URL with required parameters
       let url = `https://mixpanel.com/api/query/events/properties/values?project_id=${project_id}&event=${encodeURIComponent(event)}&name=${encodeURIComponent(name)}`;
-      
+
       // Add optional parameters if they exist
       if (workspace_id) url += `&workspace_id=${workspace_id}`;
       if (limit !== undefined) url += `&limit=${limit}`;
-      
+
       // Set up request options
       const options = {
         method: 'GET',
@@ -1506,15 +1601,15 @@ server.tool(
           'authorization': `Basic ${encodedCredentials}`
         }
       };
-      
+
       // Make the API request
       const response = await fetch(url, options);
-      
+
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`API request failed with status ${response.status}: ${errorText}`);
       }
-      
+
       const data = await response.json();
       return {
         content: [
