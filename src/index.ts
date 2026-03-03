@@ -1634,6 +1634,75 @@ server.tool(
   }
 );
 
+server.tool(
+  "download_data",
+  "Download raw event data from Mixpanel. Every data point sent to Mixpanel is stored as JSON; this API allows you to download your event data as it was received, complete with all event properties (including distinct_id) and the exact timestamp the event was fired. Returns JSONL where each line is a JSON object. Rate limit: 60 queries/hour, 3 queries/second, max 100 concurrent queries.",
+  {
+    project_id: z.string().describe("The Mixpanel project ID. Optional since it has a default.").optional(),
+    from_date: z.string().describe("The date in yyyy-mm-dd format to begin querying from (inclusive). Interpreted as UTC for projects created after Jan 1 2023, otherwise project timezone."),
+    to_date: z.string().describe("The date in yyyy-mm-dd format to query to (inclusive). Interpreted as UTC for projects created after Jan 1 2023, otherwise project timezone."),
+    event: z.string().optional().describe("A JSON array of event names to export. Example: '[\"signup\", \"purchase\"]'. If omitted, all events in the date range are returned."),
+    where: z.string().optional().describe(`An expression to filter events by properties. Uses the grammar: properties["property_name"] == "value". Example: properties["$city"] == "San Antonio". For distinct_id filtering use properties["$distinct_id"]. Supports operators: ==, !=, >, >=, <, <=, in, and, or, not.`),
+    limit: z.number().optional().describe("Maximum number of events to return. Useful for sampling or limiting large exports."),
+  },
+  async ({ project_id = DEFAULT_PROJECT_ID, from_date, to_date, event, where, limit }) => {
+    try {
+      const credentials = `${SERVICE_ACCOUNT_USER_NAME}:${SERVICE_ACCOUNT_PASSWORD}`;
+      const encodedCredentials = Buffer.from(credentials).toString('base64');
+
+      const queryParams = new URLSearchParams({
+        project_id: project_id || '',
+        from_date: from_date,
+        to_date: to_date
+      });
+
+      if (event) queryParams.append('event', event);
+      if (where) queryParams.append('where', where);
+      if (limit !== undefined) queryParams.append('limit', limit.toString());
+
+      const url = `https://data.mixpanel.com/api/2.0/export?${queryParams.toString()}`;
+
+      const options = {
+        method: 'GET',
+        headers: {
+          'accept': 'text/plain',
+          'authorization': `Basic ${encodedCredentials}`
+        }
+      };
+
+      const response = await fetch(url, options);
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw new Error(`HTTP error! status: ${response.status} - ${errorText}`);
+      }
+
+      const data = await response.text();
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: data
+          }
+        ]
+      };
+    } catch (error: unknown) {
+      console.error("Error downloading raw event data:", error);
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error downloading raw event data: ${errorMessage}`
+          }
+        ],
+        isError: true
+      };
+    }
+  }
+);
+
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
